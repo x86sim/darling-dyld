@@ -283,7 +283,7 @@ int amfi_check_dyld_policy_self(uint64_t input_flags, uint64_t* output_flags)
 		AMFI_DYLD_OUTPUT_ALLOW_FALLBACK_PATHS |
 		AMFI_DYLD_OUTPUT_ALLOW_PRINT_VARS |
 		AMFI_DYLD_OUTPUT_ALLOW_FAILED_LIBRARY_INSERTION |
-		// x86Sim: newer dyld_sim drops __interpose tuples without ALLOW_LIBRARY_INTERPOSING
+		// Newer dyld_sim drops __interpose tuples without this bit.
 		AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING;
 
 	(void)input_flags;
