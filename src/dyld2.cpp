@@ -140,6 +140,9 @@ extern "C" int __fork();
 #include "Loading.h"
 #include "DyldSharedCache.h"
 #include "SharedCacheRuntime.h"
+#ifdef DARLING
+#include "DarlingCollectMissing.h"
+#endif
 #include "StringUtils.h"
 #include "Tracing.h"
 #include "ClosureBuilder.h"
@@ -1880,6 +1883,31 @@ static void runAllStaticTerminators(void* extra)
 	}
 }
 
+// DELIBERATE DIVERGENCE FROM DYLD4. dyld4's runAllInitializersForMain (DyldAPIs.cpp:4042-4075) runs libSystem's own
+// initializer and then each libsystem image's own initializer, following no upward link, and then walks the main
+// executable. Darling mixes its own libSystem family with the macOS cache's images, so the graph has a cycle that
+// dyld4 never sees on macOS (CoreFoundation, libobjc, libswiftCore and Foundation, with Metal below Foundation):
+// walking the main executable first reaches CoreFoundation from CFNetwork and initializes Metal while CoreFoundation
+// is still in progress. So libSystem's whole walk runs first, and then libobjc's, by install name: libobjc's walk
+// completes CoreFoundation before Foundation's other dependents. libxpc, libdispatch and libsystem_trace link libobjc
+// upward, so libSystem's walk usually reaches it first by itself; the explicit step keeps the order independent of that.
+static void runInitializersOf(const char* installName, ImageLoader::InitializerTimingList& timingInfo)
+{
+	for (ImageLoader* image : sAllImages) {
+		const char* installPath = image->getInstallPath();
+		if ( (installPath != NULL) && (strcmp(installPath, installName) == 0) ) {
+			image->runInitializers(gLinkContext, timingInfo);
+			return;
+		}
+	}
+}
+
+static void runRuntimeInitializersFirst(ImageLoader::InitializerTimingList& timingInfo)
+{
+	runInitializersOf(libSystemPath(gLinkContext), timingInfo);
+	runInitializersOf("/usr/lib/libobjc.A.dylib", timingInfo);
+}
+
 void initializeMainExecutable()
 {
 	// record that we've reached this step
@@ -1888,6 +1916,7 @@ void initializeMainExecutable()
 	// run initialzers for any inserted dylibs
 	ImageLoader::InitializerTimingList initializerTimes[allImagesCount()];
 	initializerTimes[0].count = 0;
+	runRuntimeInitializersFirst(initializerTimes[0]);
 	const size_t rootCount = sImageRoots.size();
 	if ( rootCount > 1 ) {
 		for(size_t i=1; i < rootCount; ++i) {
@@ -2663,6 +2692,17 @@ static void checkEnvironmentVariables(const char* envp[])
 			const char* path = &keyEqualsValue[16];
 			sEnv.LD_LIBRARY_PATH = parseColonList(path, NULL);
 		}
+#ifdef DARLING
+		// record every unresolved symbol into the named file and keep going (dyld3/DarlingCollectMissing.h). All lazy
+		// pointers are bound at link, else a missing lazy import would only show when it is called. allowEnvVarsPrint is
+		// always true on Darling (the AMFI stub above allows everything), so it protects nothing here: a setuid or AT_SECURE
+		// process must not be told to append to a file the caller names, hence issetugid(). DYLD_PRINT_TO_FILE and
+		// DYLD_INSERT_LIBRARIES are exposed on Darling the same way and are not changed by this.
+		else if ( (strncmp(keyEqualsValue, "DARLING_DYLD_COLLECT_MISSING=", 29) == 0) && gLinkContext.allowEnvVarsPrint && !issetugid() ) {
+			dyld3::darling::collectMissingEnable(&keyEqualsValue[29]);
+			sEnv.DYLD_BIND_AT_LAUNCH = dyld3::darling::collectMissingEnabled() || sEnv.DYLD_BIND_AT_LAUNCH;
+		}
+#endif
 	}
 
 #if SUPPORT_LC_DYLD_ENVIRONMENT
@@ -5334,6 +5374,9 @@ void link(ImageLoader* image, bool forceLazysBound, bool neverUnload, const Imag
 		if ( image == sAllCacheImagesProxy )
 			path = sAllCacheImagesProxy->getIndexedPath(cacheIndex);
 #endif
+#ifdef DARLING
+		forceLazysBound = forceLazysBound || dyld3::darling::collectMissingEnabled();
+#endif
 		image->link(gLinkContext, forceLazysBound, false, neverUnload, loaderRPaths, path);
 	}
 	catch (const char* msg) {
@@ -6956,7 +6999,13 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 	switch (gProcessInfo->platform) {
 #if (TARGET_OS_OSX && TARGET_CPU_ARM64)
 		case PLATFORM_IOS:
+#ifndef DARLING
 			sClosureMode = ClosureMode::On; // <rdar://problem/56792308> Run iOS apps on macOS in dyld3 mode
+#else
+			// Stay in dyld2 mode, as Catalyst apps do. Closure-loaded images never get
+			// libdyld's __dyld lookup slot filled in, so libsystem_kernel's
+			// _dyld_func_lookup("__dyld_get_elfcalls") would call a null pointer.
+#endif
 			[[clang::fallthrough]];
 #endif
 		case PLATFORM_MACCATALYST:
