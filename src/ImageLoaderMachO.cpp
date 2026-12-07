@@ -53,12 +53,20 @@ extern "C" {
 }
 #endif
 
+#ifdef DARLING
+extern "C" void __darling_maxprot_record(unsigned long addr, unsigned long len, int max);
+#endif
+
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
 #endif
 
 #include "ImageLoaderMachO.h"
+#if __ppc__
+#include "dyld2ppc.h"
+#else
 #include "ImageLoaderMachOCompressed.h"
+#endif
 #if SUPPORT_CLASSIC_MACHO
 #include "ImageLoaderMachOClassic.h"
 #endif
@@ -584,7 +592,11 @@ ImageLoader* ImageLoaderMachO::instantiateMainExecutable(const macho_header* mh,
 	sniffLoadCommands(mh, path, false, &compressed, &segCount, &libCount, context, &codeSigCmd, &encryptCmd);
 	// instantiate concrete class based on content of load commands
 	if ( compressed ) 
+#if __ppc__
+		throw "the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet";
+#else
 		return ImageLoaderMachOCompressed::instantiateMainExecutable(mh, slide, path, segCount, libCount, context);
+#endif
 	else
 #if SUPPORT_CLASSIC_MACHO
 		return ImageLoaderMachOClassic::instantiateMainExecutable(mh, slide, path, segCount, libCount, context);
@@ -606,7 +618,11 @@ ImageLoader* ImageLoaderMachO::instantiateFromFile(const char* path, int fd, con
 	sniffLoadCommands((const macho_header*)firstPages, path, false, &compressed, &segCount, &libCount, context, &codeSigCmd, &encryptCmd);
 	// instantiate concrete class based on content of load commands
 	if ( compressed ) 
+#if __ppc__
+		throw "the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet";
+#else
 		return ImageLoaderMachOCompressed::instantiateFromFile(path, fd, firstPages, firstPagesSize, offsetInFat, lenInFat, info, segCount, libCount, codeSigCmd, encryptCmd, context);
+#endif
 	else
 #if SUPPORT_CLASSIC_MACHO
 		return ImageLoaderMachOClassic::instantiateFromFile(path, fd, firstPages, firstPagesSize, offsetInFat, lenInFat, info, segCount, libCount, codeSigCmd, context);
@@ -627,7 +643,11 @@ ImageLoader* ImageLoaderMachO::instantiateFromCache(const macho_header* mh, cons
 	sniffLoadCommands(mh, path, true, &compressed, &segCount, &libCount, context, &codeSigCmd, &encryptCmd);
 	// instantiate concrete class based on content of load commands
 	if ( compressed ) 
+#if __ppc__
+		throw "the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet";
+#else
 		return ImageLoaderMachOCompressed::instantiateFromCache(mh, path, slide, info, segCount, libCount, context);
+#endif
 	else
 #if SUPPORT_CLASSIC_MACHO
 		return ImageLoaderMachOClassic::instantiateFromCache(mh, path, slide, info, segCount, libCount, context);
@@ -647,7 +667,11 @@ ImageLoader* ImageLoaderMachO::instantiateFromMemory(const char* moduleName, con
 	sniffLoadCommands(mh, moduleName, false, &compressed, &segCount, &libCount, context, &sigcmd, &encryptCmd);
 	// instantiate concrete class based on content of load commands
 	if ( compressed ) 
+#if __ppc__
+		throw "the ppc dyld does not load images with compressed LINKEDIT (LC_DYLD_INFO) yet";
+#else
 		return ImageLoaderMachOCompressed::instantiateFromMemory(moduleName, mh, len, segCount, libCount, context);
+#endif
 	else
 #if SUPPORT_CLASSIC_MACHO
 		return ImageLoaderMachOClassic::instantiateFromMemory(moduleName, mh, len, segCount, libCount, context);
@@ -770,7 +794,7 @@ void ImageLoaderMachO::parseLoadCmds(const LinkContext& context)
 				{
 					const struct macho_segment_command* seg = (struct macho_segment_command*)cmd;
 					const bool isTextSeg = (strcmp(seg->segname, "__TEXT") == 0);
-		#if __i386__ && TARGET_OS_OSX
+		#if (__i386__ || __ppc__) && TARGET_OS_OSX // the Objective-C runtime of the old ABI
 					const bool isObjCSeg = (strcmp(seg->segname, "__OBJC") == 0);
 					if ( isObjCSeg )
 						fNotifyObjC = true;
@@ -794,7 +818,7 @@ void ImageLoaderMachO::parseLoadCmds(const LinkContext& context)
 						else if ( isTextSeg && (strcmp(sect->sectname, "__unwind_info") == 0) )
 							fUnwindInfoSectionOffset = (uint32_t)((uint8_t*)sect - fMachOData);
 
-		#if __i386__ && TARGET_OS_OSX
+		#if (__i386__ || __ppc__) && TARGET_OS_OSX // the Objective-C runtime of the old ABI
 						else if ( isObjCSeg ) {
 							if ( strcmp(sect->sectname, "__image_info") == 0 ) {
 								const uint32_t* imageInfo = (uint32_t*)(sect->addr + fSlide);
@@ -1386,6 +1410,16 @@ void* ImageLoaderMachO::getEntryFromLC_UNIXTHREAD() const
 			const x86_thread_state64_t* registers = (x86_thread_state64_t*)(((char*)cmd) + 16);
 			void* entry = (void*)(registers->rip + fSlide);
 			// <rdar://problem/8543820&9228031> verify entry point is in image
+			if ( this->containsAddress(entry) )
+				return entry;
+	#elif __ppc__
+			// the program counter of a PPC_THREAD_STATE is srr0
+			const ppc_thread_state_t* registers = (ppc_thread_state_t*)(((char*)cmd) + 16);
+		#if __DARWIN_UNIX03
+			void* entry = (void*)(registers->__srr0 + fSlide);
+		#else
+			void* entry = (void*)(registers->srr0 + fSlide);
+		#endif
 			if ( this->containsAddress(entry) )
 				return entry;
 	#endif
@@ -2238,7 +2272,11 @@ bool ImageLoaderMachO::usablePrebinding(const LinkContext& context) const
 {
 	// dylibs in dyld cache do not need to be rebased or bound
 	// for chained fixups always pretend dylib is up to date, patch tables will be used later
+#if __ppc__ // there is no shared cache
+	if ( fInSharedCache && this->allDependentLibrariesAsWhenPreBound() ) {
+#else
 	if ( fInSharedCache && (this->allDependentLibrariesAsWhenPreBound() || context.dyldCache->header.builtFromChainedFixups) ) {
+#endif
 		// allow environment variables to disable prebinding
 		if ( context.bindFlat )
 			return false;
@@ -2798,6 +2836,28 @@ void ImageLoaderMachO::darlingSealSegments()
 		else if ( result < 0 ) {
 			dyld::warn("cannot seal %s in %s: errno=%d\n", segName(i), getPath(), -result);
 		}
+	}
+}
+#endif
+
+#ifdef DARLING
+/* XNU maps the main executable with each segment's maxprot as
+ * the maximum protection, so its __TEXT (maxprot r-x) can never be made
+ * writable without VM_PROT_COPY (observed on macOS 26.7.3 and 10.14.4: EACCES /
+ * KERN_PROTECTION_FAILURE). Images dyld maps later keep the full maximum on
+ * macOS, so this is only called for the main executable. __PAGEZERO-style
+ * segments (maxprot 0) are skipped: under Darling that range is not reserved
+ * the way XNU reserves it, and other mappings may live there. */
+void ImageLoaderMachO::darlingRecordSegmentMaxProt() const
+{
+	for (unsigned int i = 0, e = segmentCount(); i < e; ++i) {
+		const struct macho_segment_command* seg = segLoadCommand(i);
+		int maxprot = seg->maxprot & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+		if (maxprot == 0 || maxprot == (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE))
+			continue;
+		if (segSize(i) == 0)
+			continue;
+		__darling_maxprot_record(segActualLoadAddress(i), segSize(i), maxprot);
 	}
 }
 #endif

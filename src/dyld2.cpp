@@ -70,7 +70,7 @@
 #include <paths.h> // for logging to console
 #endif
 
-#if !TARGET_OS_SIMULATOR
+#if !TARGET_OS_SIMULATOR && !__ppc__
 
 // The comm page is being renamed, so set our define to the new value if the old
 // value is missing
@@ -134,6 +134,15 @@ extern "C" int __fork();
 	#include "dyldSyscallInterface.h"
 #endif
 
+#if __ppc__
+// dyld2 alone: no dyld3 closures and no shared cache
+#include "dyld2ppc.h"
+#include "DarlingCollectMissing.h"
+#include "StringUtils.h"
+#include "Tracing.h"
+#include "BootArgs.h"
+#include "Defines.h"
+#else
 #include "Closure.h"
 #include "libdyldEntryVector.h"
 #include "MachOLoaded.h"
@@ -151,6 +160,7 @@ extern "C" int __fork();
 #include "BootArgs.h"
 #include "Defines.h"
 #include "RootsChecker.h"
+#endif
 
 #ifndef MH_HAS_OBJC
   #define MH_HAS_OBJC			0x40000000
@@ -447,7 +457,9 @@ static const char*					sLibraryFallbackPaths[] = { "/usr/local/lib", "/usr/lib",
 #endif
 static UndefinedHandler				sUndefinedHandler = NULL;
 static ImageLoader*					sBundleBeingLoaded = NULL;	// hack until OFI is reworked
+#if !__ppc__ // no shared cache
 static dyld3::SharedCacheLoadInfo	sSharedCacheLoadInfo;
+#endif
 static const char*					sSharedCacheOverrideDir;
        bool							gSharedCacheOverridden = false;
 ImageLoader::LinkContext			gLinkContext;
@@ -502,7 +514,9 @@ static bool							sLogClosureFailure = false;
 static bool 						sKeysDisabled = false;
 static bool							sOnlyPlatformArm64e = false; // arm64e binaries can only be loaded if they are part of the OS
 
+#if !__ppc__
 static dyld3::RootsChecker			sRootsChecker;
+#endif
 
 enum class ClosureMode {
 	// Unset means we haven't provided an env variable or boot-arg to explicitly choose a mode
@@ -1159,8 +1173,12 @@ static void notifyMonitoringDyld(RemoteNotificationResponder& responder, bool un
 		strcpy(pathPool, imagePaths[j]);
 		uint32_t len = (uint32_t)strlen(pathPool);
 		bzero(entries->uuid, 16);
+#if __ppc__
+		machHeaderUUID(loadAddresses[j], entries->uuid);
+#else
 		dyld3::MachOFile* mf = (dyld3::MachOFile*)loadAddresses[j];
 		mf->getUuid(entries->uuid);
+#endif
 		entries->loadAddress = (uint64_t)loadAddresses[j];
 		entries->pathStringOffset = (uint32_t)(pathPool - pathPoolStart);
 		entries->pathLength  = len;
@@ -1792,6 +1810,7 @@ void removeImage(ImageLoader* image)
 		}
 	}
 
+#if !__ppc__ // the ppc dyld does not use the weak definition map
 	// If this image is the potential canonical definition of any weak defs, then set them to a tombstone value
 	if ( gLinkContext.weakDefMapInitialized && image->hasCoalescedExports() && (image->getState() >= dyld_image_state_bound) ) {
 		Diagnostics diag;
@@ -1811,6 +1830,7 @@ void removeImage(ImageLoader* image)
 			}
 		});
 	}
+#endif
 
 	// log if requested
 	if ( gLinkContext.verboseLoading || (sEnv.DYLD_PRINT_LIBRARIES_POST_LAUNCH && (sMainExecutable!=NULL) && sMainExecutable->isLinked()) ) {
@@ -2806,6 +2826,7 @@ static void getHostInfo(const macho_header* mainExecutableMH, uintptr_t mainExec
 #endif
 }
 
+#if !__ppc__ // the ppc dyld has no shared region
 static void checkSharedRegionDisable(const dyld3::MachOLoaded* mainExecutableMH, uintptr_t mainExecutableSlide)
 {
 #if TARGET_OS_OSX
@@ -2828,6 +2849,12 @@ static void checkSharedRegionDisable(const dyld3::MachOLoaded* mainExecutableMH,
 #endif
 	// iOS cannot run without shared region
 }
+#else
+static void checkSharedRegionDisable(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide)
+{
+	gLinkContext.sharedRegionMode = ImageLoader::kDontUseSharedRegion;
+}
+#endif
 
 bool validImage(const ImageLoader* possibleImage)
 {
@@ -3056,11 +3083,11 @@ static const cpu_subtype_t kARM[kARM_RowCount][9] = {
 		// arm64 or arm64e with keys off
 		static const cpu_subtype_t kARM64eKeysOff[] = { CPU_SUBTYPE_ARM64E, CPU_SUBTYPE_ARM64_V8, CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_END_OF_LIST };
 	#else
+	#if defined(DARLING)
+		#include "DarlingArm64Subtypes.h"
+	#else
 		// arm64 main binary
 		static const cpu_subtype_t kARM64[] = { CPU_SUBTYPE_ARM64_V8, CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_END_OF_LIST };
-	#if defined(DARLING)
-		// DARLING arm64e compat: arm64e main binary, prefer arm64e slices but accept arm64 ones (Darling's own libraries)
-		static const cpu_subtype_t kARM64eDarling[] = { CPU_SUBTYPE_ARM64E, CPU_SUBTYPE_ARM64_V8, CPU_SUBTYPE_ARM64_ALL, CPU_SUBTYPE_END_OF_LIST };
 	#endif
 	#endif // __arm64e__
 #endif
@@ -3104,10 +3131,12 @@ static const cpu_subtype_t* findCPUSubtypeList(cpu_type_t cpu, cpu_subtype_t sub
 		#if defined(DARLING)
 			// DARLING arm64e compat: this dyld is built for plain arm64 but also runs arm64e programs, which
 			// need the arm64e slice of universal libraries (e.g. the Swift runtime) to authenticate their pointers.
-			if ( (sMainExecutableMachHeader != NULL) && ((sMainExecutableMachHeader->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) )
-				return kARM64eDarling;
-		#endif
+			return darlingArm64SubtypePreference(
+					(sMainExecutableMachHeader != NULL) && ((sMainExecutableMachHeader->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E),
+					sKeysDisabled);
+		#else
 			return kARM64;
+		#endif
 		#endif
 			break;
 	#endif
@@ -3404,12 +3433,25 @@ bool isCompatibleMachO(const uint8_t* firstPage, const char* path, int fd=-1, ui
 
 // The kernel maps in main executable before dyld gets control.  We need to 
 // make an ImageLoader* for the already mapped in main executable.
+#ifdef DARLING
+extern "C" void __darling_maxprot_init(int on);
+#endif
+
 static ImageLoaderMachO* instantiateFromLoadedImage(const macho_header* mh, uintptr_t slide, const char* path)
 {
 	// try mach-o loader
 //	if ( isCompatibleMachO((const uint8_t*)mh, path) ) {
 		ImageLoader* image = ImageLoaderMachO::instantiateMainExecutable(mh, slide, path, gLinkContext);
 		addImage(image);
+#ifdef DARLING
+		// the maximum protection XNU's loader gives the main
+		// executable's segments (see ImageLoaderMachO.cpp).
+		// Off unless DARLING_ENFORCE_MAX_PROTECTION is set to something other than empty or 0: then the table
+		// stays disabled and nothing is recorded or enforced.
+		const char* enforce = _simple_getenv(gLinkContext.envp, "DARLING_ENFORCE_MAX_PROTECTION");
+		__darling_maxprot_init(enforce != NULL && enforce[0] != '\0' && !(enforce[0] == '0' && enforce[1] == '\0'));
+		((ImageLoaderMachO*)image)->darlingRecordSegmentMaxProt();
+#endif
 		return (ImageLoaderMachO*)image;
 //	}
 	
@@ -3427,15 +3469,21 @@ static bool dylibsCanOverrideCache()
 
 const void* imMemorySharedCacheHeader()
 {
+#if __ppc__ // no shared cache
+	return nullptr;
+#else
 	return sSharedCacheLoadInfo.loadAddress;
+#endif
 }
 
 
 const char* getStandardSharedCacheFilePath()
 {
+#if !__ppc__
 	if ( sSharedCacheLoadInfo.loadAddress != nullptr )
 		return sSharedCacheLoadInfo.path;
 	else
+#endif
 		return nullptr;
 }
 
@@ -3447,6 +3495,7 @@ bool hasInsertedOrInterposingLibraries() {
 #if SUPPORT_VERSIONED_PATHS
 static bool findInSharedCacheImage(const char* path, bool searchByPath, const struct stat* stat_buf, const macho_header** mh, const char** pathInCache, long* slide)
 {
+#if !__ppc__ // no shared cache
 	dyld3::SharedCacheFindDylibResults results;
 	if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, path, &results) ) {
 		*mh			 = (macho_header*)results.mhInCache;
@@ -3454,13 +3503,18 @@ static bool findInSharedCacheImage(const char* path, bool searchByPath, const st
 		*slide	     = results.slideInCache;
 		return true;
 	}
+#endif
 	return false;
 }
 #endif
 
 bool inSharedCache(const char* path)
 {
+#if __ppc__
+	return false;
+#else
 	return dyld3::pathIsInSharedCacheImage(sSharedCacheLoadInfo, path);
+#endif
 }
 
 
@@ -3698,9 +3752,11 @@ static ImageLoader* loadPhase6(int fd, const struct stat& stat_buf, const char* 
 				throwf("pread of extra load commands past 4KB failed: %d", errno);
 		}
 
+#if !__ppc__ // ppc images are all for Mac OS X, and those of 10.5 and earlier name no platform
 		if ( !((dyld3::MachOFile*)mh)->loadableIntoProcess((dyld3::Platform)gProcessInfo->platform, path) ) {
 			throwf("mach-o, but not built for platform %s", dyld3::MachOFile::platformName((dyld3::Platform)gProcessInfo->platform));
 		}
+#endif
 
 #if __has_feature(ptrauth_calls)
 		if ( !sKeysDisabled && ((sMainExecutableMachHeader->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) && ((mh->cpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E) )
@@ -3806,6 +3862,7 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 	struct stat statBuf;
 	bool didStat = false;
 	bool existsOnDisk;
+#if !__ppc__ // the ppc dyld has no shared cache
 	__block dyld3::SharedCacheFindDylibResults shareCacheResults;
 	shareCacheResults.image = nullptr;
 
@@ -3901,6 +3958,7 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 			return checkandAddImage(imageLoader, context);
 		}
 	}
+#endif
 
 	// not in cache or cache not usable
 	if ( !didStat ) {
@@ -3918,10 +3976,12 @@ static ImageLoader* loadPhase5load(const char* path, const char* orgPath, const 
 		// try opening file
 		imageLoader = loadPhase5open(path, context, statBuf, exceptions);
 		if ( imageLoader != NULL ) {
+#if !__ppc__
 			if ( shareCacheResults.image != nullptr ) {
 				// if image was found in cache, but is overridden by a newer file on disk, record what the image overrides
 				imageLoader->setOverridesCachedDylib(shareCacheResults.image->imageNum());
 			}
+#endif
 			return imageLoader;
 		}
 	}
@@ -4013,12 +4073,14 @@ static ImageLoader* loadPhase4(const char* path, const char* orgPath, const Load
  			if ( image != NULL )
  				break;
  		}
+#if !__ppc__ // no shared cache
 		if ( image != NULL ) {
 			// if original path is in the dyld cache, then mark this one found as an override
 			dyld3::SharedCacheFindDylibResults shareCacheResults;
 			if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, path, &shareCacheResults) && (shareCacheResults.image != nullptr) )
 				image->setOverridesCachedDylib(shareCacheResults.image->imageNum());
 		}
+#endif
 	}
 	if ( image == NULL )
 		image = loadPhase5(path, orgPath, context, cacheIndex, exceptions);
@@ -4181,6 +4243,7 @@ static ImageLoader* loadPhase2(const char* path, const char* orgPath, const Load
 				if ( image == NULL)
 					image = loadPhase2cache(npath, orgPath, context, cacheIndex, exceptions);
 				if ( image != NULL ) {
+#if !__ppc__ // no shared cache
 					// if original path is in the dyld cache, then mark this one found as an override
 					dyld3::SharedCacheFindDylibResults shareCacheResults;
 					if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, path, &shareCacheResults) && (shareCacheResults.image != nullptr) ) {
@@ -4194,6 +4257,7 @@ static ImageLoader* loadPhase2(const char* path, const char* orgPath, const Load
 						// as the root prefix has been applied to 'path', but the framework path searches without a root path prefix
 						image->setOverridesCachedDylib(shareCacheResults.image->imageNum());
 					}
+#endif
 #endif
 					return image;
 				}
@@ -4216,6 +4280,7 @@ static ImageLoader* loadPhase2(const char* path, const char* orgPath, const Load
 			if ( image == NULL)
 				image = loadPhase2cache(libpath, orgPath, context, cacheIndex, exceptions);
 			if ( image != NULL ) {
+#if !__ppc__ // no shared cache
 				// if original path is in the dyld cache, then mark this one found as an override
 			    dyld3::SharedCacheFindDylibResults shareCacheResults;
 			    if ( dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, path, &shareCacheResults) && (shareCacheResults.image != nullptr) ) {
@@ -4229,6 +4294,7 @@ static ImageLoader* loadPhase2(const char* path, const char* orgPath, const Load
 				    // as the root prefix has been applied to 'path', but the library path searches without a root path prefix
 				    image->setOverridesCachedDylib(shareCacheResults.image->imageNum());
 			    }
+#endif
 #endif
 			    return image;
 		   }
@@ -4244,9 +4310,11 @@ static ImageLoader* loadPhase1(const char* path, const char* orgPath, const Load
 	ImageLoader* image = NULL;
 
 	bool pathIsInDyldCacheWhichCannotBeOverridden = false;
+#if !__ppc__ // no shared cache
 	if ( sSharedCacheLoadInfo.loadAddress != nullptr ) {
 		pathIsInDyldCacheWhichCannotBeOverridden = sSharedCacheLoadInfo.loadAddress->hasNonOverridablePath(path);
 	}
+#endif
 
 	// <rdar://problem/48490116> dyld customer cache cannot be overridden
 	if ( !pathIsInDyldCacheWhichCannotBeOverridden ) {
@@ -4399,6 +4467,7 @@ ImageLoader* load(const char* path, const LoadContext& context, unsigned& cacheI
 		for (std::vector<const char*>::iterator it = exceptions.begin(); it != exceptions.end(); ++it) {
 			free((void*)(*it));
 		}
+#if !__ppc__ // no shared cache
 		// if loaded image is not from cache, but original path is in cache
 		// set gSharedCacheOverridden flag to disable some ObjC optimizations
 		if ( !gSharedCacheOverridden && !image->inSharedCache() && image->isDylib() && dyld3::MachOFile::isSharedCacheEligiblePath(path) && inSharedCache(path) ) {
@@ -4408,6 +4477,7 @@ ImageLoader* load(const char* path, const LoadContext& context, unsigned& cacheI
 		dyld3::SharedCacheFindDylibResults shareCacheResults;
 		if ( !image->inSharedCache() && dyld3::findInSharedCacheImage(sSharedCacheLoadInfo, image->getRealPath(), &shareCacheResults) && (shareCacheResults.image != nullptr) )
 			image->setOverridesCachedDylib(shareCacheResults.image->imageNum());
+#endif
 		
 		return image;
 	}
@@ -4439,6 +4509,7 @@ ImageLoader* load(const char* path, const LoadContext& context, unsigned& cacheI
 
 
 
+#if !__ppc__ // no shared cache
 static void mapSharedCache(uintptr_t mainExecutableSlide)
 {
 	dyld3::SharedCacheOptions opts;
@@ -4476,6 +4547,7 @@ static void mapSharedCache(uintptr_t mainExecutableSlide)
 //	}
 //#endif
 }
+#endif
 
 
 
@@ -4641,6 +4713,10 @@ const char* getErrorMessage()
 
 void halt(const char* message)
 {
+#if __ppc__ // no shared cache
+	if ( false ) {
+	}
+#else
 	if ( sSharedCacheLoadInfo.errorMessage != nullptr ) {
 		// <rdar://problem/45957449> if dyld fails with a missing dylib and there is no shared cache, display the shared cache load error message
 		dyld::log("dyld: dyld cache load error: %s\n", sSharedCacheLoadInfo.errorMessage);
@@ -4668,6 +4744,7 @@ void halt(const char* message)
 		dyld::log("dyld: %s\n", message);
 		strlcat(error_string, message, sizeof(error_string));
 	}
+#endif
 	else {
 		dyld::log("dyld: %s\n", message);
 		strlcpy(error_string, message, sizeof(error_string));
@@ -5032,11 +5109,15 @@ void registerObjCNotifiers(_dyld_objc_notify_mapped mapped, _dyld_objc_notify_in
 
 bool sharedCacheUUID(uuid_t uuid)
 {
+#if __ppc__ // no shared cache
+	return false;
+#else
 	if ( sSharedCacheLoadInfo.loadAddress == nullptr )
 		return false;
 
 	sSharedCacheLoadInfo.loadAddress->getUUID(uuid);
 	return true;
+#endif
 }
 
 #if SUPPORT_ACCELERATE_TABLES
@@ -5168,7 +5249,11 @@ static void setContext(const macho_header* mainExecutableMH, int argc, const cha
 	gLinkContext.notifySingle			= &notifySingle;
 	gLinkContext.notifyBatch			= &notifyBatch;
 	gLinkContext.removeImage			= &removeImage;
+#if __ppc__ // no dtrace
+	gLinkContext.registerDOFs			= NULL;
+#else
 	gLinkContext.registerDOFs			= dyld3::Loader::dtraceUserProbesEnabled() ? &registerDOFs : NULL;
+#endif
 	gLinkContext.clearAllDepths			= &clearAllDepths;
 	gLinkContext.printAllDepths			= &printAllDepths;
 	gLinkContext.imageCount				= &imageCount;
@@ -5714,7 +5799,7 @@ void notifyKernelAboutImage(const struct macho_header* mh, const char* fileInfo)
 	}
 }
 
-#if TARGET_OS_OSX
+#if TARGET_OS_OSX && !__ppc__ // the ppc dyld does not start the simulator's dyld
 static void* getProcessInfo() { return dyld::gProcessInfo; }
 #ifdef DARLING
 #undef kdebug_is_enabled
@@ -6040,7 +6125,7 @@ fake_main()
 
 
 
-#if !TARGET_OS_SIMULATOR
+#if !TARGET_OS_SIMULATOR && !__ppc__ // the ppc dyld has no dyld3 closures
 
 static bool envVarMatches(const dyld3::closure::LaunchClosure* mainClosure, const char* envp[], const char* varName)
 {
@@ -6737,7 +6822,7 @@ static const dyld3::closure::LaunchClosure* findCachedLaunchClosure(const uint8_
 	return closure;
 }
 
-#endif // !TARGET_OS_SIMULATOR
+#endif // !TARGET_OS_SIMULATOR && !__ppc__
 
 	
 static ClosureMode getPlatformDefaultClosureMode() {
@@ -6791,6 +6876,14 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 		if ( (mainExecutableMH->cpusubtype == CPU_SUBTYPE_ARM64_V8) || (mainExecutableMH->cpusubtype == CPU_SUBTYPE_ARM64_ALL) )
 			sKeysDisabled = true;
 	}
+#elif defined(DARLING) && defined(__arm64__)
+	// Darling's dyld is plain arm64, so the block above is not built. Darling's loader (mldr) passes the same
+	// ptrauth_disabled=1 when it turned the PAC keys off for this process (the DisablePointerAuthentication
+	// setting), which is what lets an arm64e slice run in a plain arm64 process.
+	if ( const char* disableStr = _simple_getenv(apple, "ptrauth_disabled") ) {
+		if ( strcmp(disableStr, "1") == 0 )
+			sKeysDisabled = true;
+	}
 #endif
 
     // Grab the cdHash of the main executable from the environment
@@ -6819,6 +6912,10 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 	// Set the platform ID in the all image infos so debuggers can tell the process type
 	// FIXME: This can all be removed once we make the kernel handle it in rdar://43369446
 	// The host may not have the platform field in its struct, but there's space for it in the padding, so always set it
+#if __ppc__
+	// ppc programs are for Mac OS X; those of 10.5 and earlier name no platform
+	gProcessInfo->platform = PLATFORM_MACOS;
+#else
 	{
 		__block bool platformFound = false;
 		((dyld3::MachOFile*)mainExecutableMH)->forEachSupportedPlatform(^(dyld3::Platform platform, uint32_t minOS, uint32_t sdk) {
@@ -6838,8 +6935,9 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 #endif
 		}
 	}
+#endif
 
-#if TARGET_OS_OSX
+#if TARGET_OS_OSX && !__ppc__ // no other platforms and no simulator for ppc
 	// Check to see if we need to override the platform
 	const char* forcedPlatform = _simple_getenv(envp, "DYLD_FORCE_PLATFORM");
 	if (forcedPlatform) {
@@ -7169,7 +7267,7 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 		}
 	}
 
-#if !TARGET_OS_SIMULATOR
+#if !TARGET_OS_SIMULATOR && !__ppc__ // the ppc dyld has no closures
 	if ( sClosureMode == ClosureMode::Off ) {
 		if ( gLinkContext.verboseWarnings )
 			dyld::log("dyld: not using closures\n");
@@ -7333,7 +7431,7 @@ _main(const macho_header* mainExecutableMH, uintptr_t mainExecutableSlide,
 			}
 		}
 	}
-#endif // TARGET_OS_SIMULATOR
+#endif // !TARGET_OS_SIMULATOR && !__ppc__
 	// could not use closure info, launch old way
 	sLaunchModeUsed = 0;
 
@@ -7378,7 +7476,10 @@ reloadAllImages:
 #endif
 
 
-#if TARGET_OS_OSX
+#if __ppc__
+		// ppc programs are old macOS binaries
+		gLinkContext.strictMachORequired = false;
+#elif TARGET_OS_OSX
 		gLinkContext.strictMachORequired = false;
         // <rdar://problem/22805519> be less strict about old macOS mach-o binaries
         ((dyld3::MachOFile*)mainExecutableMH)->forEachSupportedPlatform(^(dyld3::Platform platform, uint32_t minOS, uint32_t sdk) {
