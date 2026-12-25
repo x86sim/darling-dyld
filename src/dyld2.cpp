@@ -406,6 +406,7 @@ struct EnvironmentVariables {
 							//	DYLD_PRINT_REBASINGS			==> gLinkContext.verboseRebase
 							//	DYLD_PRINT_DOFS					==> gLinkContext.verboseDOF
 							//	DYLD_PRINT_APIS					==> gLogAPIs
+							//	DYLD_PRINT_ERRORS				==> gLogThrownErrors
 							//	DYLD_IGNORE_PREBINDING			==> gLinkContext.prebindUsage
 							//	DYLD_PREBIND_DEBUG				==> gLinkContext.verbosePrebinding
 							//	DYLD_NEW_LOCAL_SHARED_REGIONS	==> gLinkContext.sharedRegionMode
@@ -481,6 +482,8 @@ static const char*					sSharedCacheOverrideDir;
        bool							gSharedCacheOverridden = false;
 ImageLoader::LinkContext			gLinkContext;
 bool								gLogAPIs = false;
+// log each message passed to throwf() before it is thrown, for targets where the exception is never delivered
+static bool						gLogThrownErrors = false;
 #if SUPPORT_ACCELERATE_TABLES
 bool								gLogAppAPIs = false;
 #endif
@@ -693,17 +696,24 @@ const char* mkstringf(const char* format, ...)
 
 void throwf(const char* format, ...) 
 {
+	bool logged = false;
 	_SIMPLE_STRING buf = _simple_salloc();
 	if ( buf != NULL ) {
 		va_list	list;
 		va_start(list, format);
 		_simple_vsprintf(buf, format, list);
 		va_end(list);
+		if ( gLogThrownErrors ) {
+			dyld::log("dyld: throw: %s\n", _simple_string(buf));
+			logged = true;
+		}
 		const char*	t = strdup(_simple_string(buf));
 		_simple_sfree(buf);
 		if ( t != NULL )
 			throw t;
 	}
+	if ( gLogThrownErrors && !logged )
+		dyld::log("dyld: throw: throwf, out of memory error\n");
 	throw "throwf, out of memory error";
 }
 
@@ -2430,6 +2440,9 @@ void processDyldEnvironmentVariable(const char* key, const char* value, const ch
 	}
 	else if ( strcmp(key, "DYLD_PRINT_STATISTICS_DETAILS") == 0 ) {
 		sEnv.DYLD_PRINT_STATISTICS_DETAILS = true;
+	}
+	else if ( strcmp(key, "DYLD_PRINT_ERRORS") == 0 ) {
+		gLogThrownErrors = true;
 	}
 	else if ( strcmp(key, "DYLD_PRINT_SEGMENTS") == 0 ) {
 		gLinkContext.verboseMapping = true;
@@ -5954,8 +5967,15 @@ static uint64_t        kdebug_trace_string(uint32_t debugid, uint64_t str_id, co
 //int             (*amfi_check_dyld_policy_self)(uint64_t input_flags, uint64_t* output_flags);
 #endif
 
+// dyld_sim calls this before it runs the initializers of the images it loaded. The host dyld sends no
+// "before initializers" event to its own monitors either (its notifier protocol has load, unload and main only),
+// so there is nothing to forward.
+static void notifyMonitoringDyldBeforeInitializers()
+{
+}
+
 static const SyscallHelpers sSysCalls = {
-		14,
+		18,
 		// added in version 1
 		&open,
 		&close, 
@@ -6030,7 +6050,17 @@ static const SyscallHelpers sSysCalls = {
 		&fstat,
 		&vm_copy,
 		// Added in version 14
-		&task_dyld_process_info_notify_get
+		&task_dyld_process_info_notify_get,
+		// Added in version 15
+		&fsgetpath,
+		// Added in version 16
+		&getattrlistbulk,
+		// Added in version 17
+		&getattrlist,
+		&getfsstat,
+		&notifyMonitoringDyldBeforeInitializers,
+		// Added in version 18
+		&sysctlbyname,
 };
 
 __attribute__((noinline))
