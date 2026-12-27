@@ -173,7 +173,7 @@ extern "C" ssize_t __sendto(int, const void *, size_t, int, const struct sockadd
 
 
 // ARM and x86_64 are the only architecture that use cpu-sub-types
-#define CPU_SUBTYPES_SUPPORTED  ((__arm__ || __arm64__ || __x86_64__) && !TARGET_OS_SIMULATOR)
+#define CPU_SUBTYPES_SUPPORTED  ((__arm__ || __arm64__ || __x86_64__ || __ppc__) && !TARGET_OS_SIMULATOR)
 
 #if __LP64__
 	#define LC_SEGMENT_COMMAND		LC_SEGMENT_64
@@ -276,6 +276,16 @@ static bool darlingHasTrueEntitlement(const char* key)
 
 	free(blob);
 	return result;
+}
+
+// Whether Darling's configuration enforces code signing or seals images. For
+// the simulator loader, which is loaded before configureProcessRestrictions()
+// fills in sDarlingCodeSigning.
+static bool darlingEnforcesCodeSigning()
+{
+	dserver_system_config_t config;
+	return (__darling_get_system_config(&config) == 0)
+		&& ((config.code_signing_policy == dserver_code_signing_policy_enforce) || config.seal_images);
 }
 
 // Darling's stand-in for AMFI's dyld policy.
@@ -3176,6 +3186,23 @@ static const cpu_subtype_t kX86_64[kX86_64_RowCount][5] = {
 #endif
 
 
+#if __ppc__
+//
+//     32-bit PowerPC sub-type lists
+//
+//  Darling runs programs on a G3 (750) or a G4 (7400). The generic slice comes before those of processors that are neither, and
+//  a G3 takes a G4 slice only if the file has nothing else. A 970 (G5) slice of a universal file is never used: it may hold
+//  64-bit instructions.
+//
+static const cpu_subtype_t kPPC7400[] = { CPU_SUBTYPE_POWERPC_7400, CPU_SUBTYPE_POWERPC_7450, CPU_SUBTYPE_POWERPC_750, CPU_SUBTYPE_POWERPC_ALL,
+	CPU_SUBTYPE_POWERPC_604e, CPU_SUBTYPE_POWERPC_604, CPU_SUBTYPE_POWERPC_603ev, CPU_SUBTYPE_POWERPC_603e, CPU_SUBTYPE_POWERPC_603,
+	CPU_SUBTYPE_POWERPC_602, CPU_SUBTYPE_POWERPC_601, CPU_SUBTYPE_END_OF_LIST };
+static const cpu_subtype_t kPPC750[] = { CPU_SUBTYPE_POWERPC_750, CPU_SUBTYPE_POWERPC_ALL,
+	CPU_SUBTYPE_POWERPC_604e, CPU_SUBTYPE_POWERPC_604, CPU_SUBTYPE_POWERPC_603ev, CPU_SUBTYPE_POWERPC_603e, CPU_SUBTYPE_POWERPC_603,
+	CPU_SUBTYPE_POWERPC_602, CPU_SUBTYPE_POWERPC_601, CPU_SUBTYPE_POWERPC_7400, CPU_SUBTYPE_POWERPC_7450, CPU_SUBTYPE_END_OF_LIST };
+#endif
+
+
 // scan the tables above to find the cpu-sub-type-list for this machine
 static const cpu_subtype_t* findCPUSubtypeList(cpu_type_t cpu, cpu_subtype_t subtype)
 {
@@ -3220,6 +3247,10 @@ static const cpu_subtype_t* findCPUSubtypeList(cpu_type_t cpu, cpu_subtype_t sub
 					return kX86_64[i];
 			}
 			break;
+#endif
+#if __ppc__
+		case CPU_TYPE_POWERPC:
+			return (subtype == CPU_SUBTYPE_POWERPC_7400) ? kPPC7400 : kPPC750;
 #endif
 	}
 	return NULL;
@@ -3438,7 +3469,7 @@ bool isTranslated()
 // on the current processor. //
 bool isCompatibleMachO(const uint8_t* firstPage, const char* path, int fd=-1, uint64_t sliceOffset=0, uint64_t sliceLen=-1)
 {
-#if CPU_SUBTYPES_SUPPORTED
+#if CPU_SUBTYPES_SUPPORTED && !__ppc__ // a ppc image that is not in a universal file is used whatever its subtype is
 	// It is deemed compatible if any of the following are true:
 	//  1) mach_header subtype is in list of compatible subtypes for running processor
 	//  2) mach_header subtype is same as running processor subtype
@@ -3686,9 +3717,9 @@ static bool isSimulatorBinary(const uint8_t* firstPages, const char* path)
 #endif
 
 #ifdef DARLING
-// A sealed copy of an image file (see DC_F_SNAPSHOT_IMAGE), optional for
-// regular images and required for the simulator loader. Reading, verifying
-// and mapping the copy ensures that the mapped bytes are the verified bytes.
+// A sealed copy of an image file (see DC_F_SNAPSHOT_IMAGE), made when code
+// signing is enforced. Reading, verifying and mapping the copy ensures that
+// the mapped bytes are the verified bytes.
 // Only the copy's descriptor is owned here.
 class DarlingImageSnapshot {
 public:
@@ -6096,10 +6127,17 @@ static const char* useSimulatorDyld(int fd, const macho_header* mainExecutableMH
 		return "stat(dyld_sim) failed";
 
 #ifdef DARLING
+	// As for other images, only a configuration that enforces code signing
+	// needs the mapped bytes to be the verified ones. Otherwise the file
+	// itself is mapped: its pages are shared by all processes, and what is
+	// kept about it by its identity (the verification of its signature,
+	// translations of its code) serves them all.
 	const int originalFD = fd;
 	DarlingImageSnapshot snapshot;
-	if ( const char* error = snapshot.capture(fd, sb) )
-		return error;
+	if ( darlingEnforcesCodeSigning() ) {
+		if ( const char* error = snapshot.capture(fd, sb) )
+			return error;
+	}
 	fd = snapshot.descriptor(fd);
 #endif
 
