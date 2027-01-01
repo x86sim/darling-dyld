@@ -453,9 +453,11 @@ static ImagePathIndex<ImageLoader>	sImagesByPath;
 static ImagePathIndex<ImageLoader>	sImagesByInstallPath;
 static FlatExportIndex				sFlatExportIndex;
 static size_t						sFlatExportIndexedCount = 0;
-static uint32_t						sFlatExportLookupCalls = 0;
+static size_t						sFlatExportImagesSearched = 0;
 static uint32_t						sFlatExportHideGen = 0;
-static constexpr uint32_t			kFlatExportIndexThreshold = 16;
+// The index (12,000 names, 256 KB in a program with 40 images) is worth building once the searches it saves cost more than
+// it does: so many export tries searched, which is 16 lookups with 512 images, 195 with 42.
+static constexpr size_t				kFlatExportIndexThreshold = 8192;
 static uint64_t						sNextImageOrder = 0;
 struct DyldSearchDirOps : SearchDirPosixOps {
 	static int statDir(const char* path, struct stat* st)
@@ -5171,8 +5173,8 @@ bool flatFindExportedSymbol(const char* name, const ImageLoader::Symbol** sym, c
 	ImageLoader* candidate = NULL;
 
 	allImagesLock();
-		if ( sFlatExportLookupCalls < kFlatExportIndexThreshold ) {
-			++sFlatExportLookupCalls;
+		if ( sFlatExportImagesSearched < kFlatExportIndexThreshold ) {
+			sFlatExportImagesSearched += sAllImages.size();
 		}
 		else {
 			const uint32_t hideGen = ImageLoader::hideExportsGeneration();
